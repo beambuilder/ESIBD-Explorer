@@ -1545,7 +1545,9 @@ class LiveDisplay(Plugin):  # noqa: PLR0904
     subtract backgrounds, or export displayed data to the current session.
     Data is only collected if the corresponding live display is visible.
     The length of the displayed history is determined by the display time
-    control in the tool bar.
+    control in the tool bar. Optionally, the legend shows stability statistics
+    for the displayed range of each channel: mean ± standard deviation
+    (relative standard deviation), and the linear drift per minute relative to the mean.
 
     Frequently updating those plots is typically the computationally most
     expensive action. Thus you might want to reduce
@@ -1562,7 +1564,9 @@ class LiveDisplay(Plugin):  # noqa: PLR0904
     subtract backgrounds, or export displayed data to the current session.
     Data is only collected if the corresponding live display is visible.
     The length of the displayed history is determined by the display time
-    control in the tool bar.
+    control in the tool bar. Optionally, the legend shows stability statistics
+    for the displayed range of each channel: mean ± standard deviation
+    (relative standard deviation), and the linear drift per minute relative to the mean.
 
     Frequently updating those plots is typically the computationally most
     expensive action. Thus you might want to reduce
@@ -1601,6 +1605,7 @@ class LiveDisplay(Plugin):  # noqa: PLR0904
         self.livePlotWidgets: list[PlotItem | PlotWidget | ViewBox] = []
         self.channelGroups = {}
         self.updateLegend = True
+        self.lastStatsTime = 0.0
         self.dataFileType = f'_{self.parentPlugin.name.lower()}.dat.h5'
         self.previewFileTypes = [self.dataFileType]
 
@@ -1642,6 +1647,8 @@ class LiveDisplay(Plugin):  # noqa: PLR0904
                                                             MultiState(self.GroupActionState.UNIT, 'Group channels by group parameter.', self.makeCoreIcon('group_group.png')),
                                                             MultiState(self.GroupActionState.GROUP, 'Show all channels together.', self.makeCoreIcon('group_all.png'))],
                                                         event=lambda: (self.initFig(), self.plot(apply=True)), attr='groupMode')
+        self.statsAction = self.addStateAction(event=self.statsChanged, toolTipFalse='Show stability statistics in legend.', iconFalse=self.makeCoreIcon('chart.png'),
+                                               toolTipTrue='Hide stability statistics.', iconTrue=self.makeCoreIcon('chart.png'), attr='showStats')
         self.displayTimeComboBox = RestoreFloatComboBox(parentPlugin=self, default='2', items='-1, 0.2, 1, 2, 3, 5, 10, 60, 600, 1440', attr=self.DISPLAYTIME,
                                                         event=self.displayTimeChanged, minimum=.2, maximum=3600,
                                                         toolTip=f'Length of displayed {self.parentPlugin.name} history in min.\nWhen -1, all history is shown.')
@@ -1667,6 +1674,64 @@ class LiveDisplay(Plugin):  # noqa: PLR0904
         self.updateMouseEnabled(x=False, y=True)
         self.autoRangeY()
         self.plot(apply=True)
+
+    def statsChanged(self) -> None:
+        """Add or remove the stability statistics in the legend."""
+        self.updateLegend = True  # recreates plain labels, statistics are added again if active
+        self.plot(apply=True)
+
+    @staticmethod
+    def getStatsText(t: np.ndarray, y: np.ndarray) -> str:
+        """Return mean, standard deviation, relative standard deviation, and linear drift of y as text.
+
+        :param t: Time axis in seconds.
+        :type t: np.ndarray
+        :param y: Values corresponding to t. May contain np.nan.
+        :type y: np.ndarray
+        :return: Formatted statistics. Empty if there are less than 3 valid data points.
+        :rtype: str
+        """
+        length = min(t.shape[0], y.shape[0])
+        t = t[:length]
+        y = y[:length].astype(np.float64)
+        valid = np.isfinite(y)
+        if np.count_nonzero(valid) < 3:  # noqa: PLR2004
+            return ''
+        t = t[valid]
+        y = y[valid]
+        mean = float(y.mean())
+        sd = float(y.std(ddof=1))
+        tCentered = t - t.mean()
+        tVariance = float(np.dot(tCentered, tCentered))
+        slope = float(np.dot(tCentered, y - mean)) / tVariance * 60 if tVariance > 0 else 0  # linear least squares fit, per minute
+        if mean != 0:
+            return f'{mean:.5g} ± {sd:.3g} ({sd / abs(mean) * 100:.2g} %), {slope / abs(mean) * 100:+.2g} %/min'
+        return f'{mean:.5g} ± {sd:.3g}, {slope:+.2g} /min'
+
+    def updateStats(self, timeAxes: dict[str, tuple[int, int | None, int, np.ndarray]]) -> None:
+        """Append stability statistics of the displayed range to the legend labels.
+
+        Uses all data points in the displayed range, independent of data thinning and smoothing.
+
+        :param timeAxes: The time axes as returned by getTimeAxes.
+        :type timeAxes: dict[str, tuple[int, int, int, np.ndarray]]
+        """
+        self.lastStatsTime = time.time()
+        for livePlotWidget, channels in zip(self.livePlotWidgets, self.channelGroups.values(), strict=True):
+            legend = (livePlotWidget if isinstance(livePlotWidget, (PlotItem, PlotWidget)) else cast('PlotItem | PlotWidget', self.livePlotWidgets[0])).legend
+            if not legend:
+                continue
+            for channel in channels:
+                device = channel.getDevice()
+                if not channel.plotCurve or not channel.convertDataDisplay or not isinstance(device, Device) or device.name not in timeAxes:
+                    continue
+                label = legend.getLabel(channel.plotCurve)
+                if label:
+                    i_min, i_max, _, _ = timeAxes[device.name]
+                    stats = self.getStatsText(device.time.get(index_min=i_min, index_max=i_max),
+                                              channel.convertDataDisplay(channel.getValues(subtractBackground=device.subtractBackgroundActive(), index_min=i_min, index_max=i_max)))
+                    label.setText(f'{channel.plotCurve.name()}: {stats}' if stats else channel.plotCurve.name())
+            legend.updateSize()
 
     def subtractBackgroundChanged(self) -> None:
         """Relays change of background subtraction to corresponding action in parentPlugin."""
@@ -1883,6 +1948,8 @@ class LiveDisplay(Plugin):  # noqa: PLR0904
                 self.testControl(self.stackAction, value=0)  # value does not matter, just rolling
                 self.app.processEvents()
                 time.sleep(1)
+            for _ in range(2):  # toggle and restore
+                self.testControl(self.statsAction, not self.statsAction.state, 1)
             if hasattr(self, 'exportAction') and self.parentPlugin.file:
                 self.testControl(self.exportAction, value=True)
                 if self.waitForCondition(condition=lambda parentPlugin=self.parentPlugin: parentPlugin.file.name, timeoutMessage='saving data', timeout=10):
@@ -2019,6 +2086,7 @@ class LiveDisplay(Plugin):  # noqa: PLR0904
             else:
                 self.livePlotWidgets[0].setXRange(self.parentPlugin.minTime(), time.time())
 
+        updateStats = self.statsAction.state and (apply or self.updateLegend or time.time() - self.lastStatsTime >= 1)  # limit update rate of statistics
         if self.updateLegend:
             for livePlotWidget, channels in zip(self.livePlotWidgets, self.channelGroups.values(), strict=True):
                 if isinstance(livePlotWidget, (PlotItem, PlotWidget)):
@@ -2032,6 +2100,8 @@ class LiveDisplay(Plugin):  # noqa: PLR0904
                         if channel.plotCurve:
                             legend.addItem(channel.plotCurve, name=channel.plotCurve.name())
             self.updateLegend = False
+        if updateStats:
+            self.updateStats(timeAxes)
 
         if self.parentPlugin.pluginType in {PLUGINTYPE.INPUTDEVICE, PLUGINTYPE.OUTPUTDEVICE} and self.parentPlugin.recording:
             cast('Device', self.parentPlugin).measureInterval()
